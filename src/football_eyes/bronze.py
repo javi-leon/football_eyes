@@ -9,9 +9,6 @@ from pathlib import Path
 from football_eyes.SofascoreClient import SofascoreClient
 from football_eyes.exceptions import RateLimitAbortError
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
-BRONZE_DIR = BASE_DIR / "data" / "bronze"
-BRONZE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 
@@ -101,7 +98,7 @@ def extract_lineups(client: SofascoreClient):
     lineups_existentes = pd.read_parquet(ruta_lineups) if ruta_lineups.exists() else pd.DataFrame()
     downloaded_matches = set(lineups_existentes['match_id'].unique()) if not lineups_existentes.empty else set()
 
-    calendario = pd.read_parquet(BRONZE_DIR / "calendario_challenger.parquet")
+    calendario = pd.read_parquet(config.CALENDAR_PATH)
     
     # Todos los partidos finalizados que aún no hemos descargado
     pendientes = calendario[
@@ -162,7 +159,7 @@ def extract_events(client: SofascoreClient):
                 except ValueError:
                     continue
 
-    lineups = pd.read_parquet(config.BRONZE_DIR / "lineups.parquet")
+    lineups = pd.read_parquet(config.LINEUPS_PATH)
     lineups_activos = lineups[lineups['minutes_played'] > 0]
 
     # 2. Filtrado vectorial instantáneo (O(1)) de los que ya están en disco
@@ -228,7 +225,7 @@ def extract_shots(client: SofascoreClient):
             except ValueError:
                 continue
 
-    lineups = pd.read_parquet(config.BRONZE_DIR / "lineups.parquet")
+    lineups = pd.read_parquet(config.LINEUPS_PATH)
     #Solo mantener los partidos que no tienen un archivo de tiros ya extraído
     match_ids = [m for m in lineups['match_id'].unique() if m not in procesados]
 
