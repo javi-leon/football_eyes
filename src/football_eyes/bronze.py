@@ -1,3 +1,4 @@
+from football_eyes import config
 import time
 import random
 import pandas as pd
@@ -5,18 +6,20 @@ from curl_cffi import requests
 import os
 from pathlib import Path
 
+from football_eyes.SofascoreClient import SofascoreClient
+from football_eyes.exceptions import RateLimitAbortError
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 BRONZE_DIR = BASE_DIR / "data" / "bronze"
 BRONZE_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def extract_calendar():
-    league_id = 9
-    season_id = 96912
-    calendar_path = BRONZE_DIR / "calendario_challenger.parquet"
 
+def extract_calendar(client: SofascoreClient):
     existing_df = (
-        pd.read_parquet(calendar_path) if calendar_path.exists() else pd.DataFrame()
+        pd.read_parquet(config.CALENDAR_PATH)
+        if config.CALENDAR_PATH.exists()
+        else pd.DataFrame()
     )
 
     if not existing_df.empty:
@@ -34,31 +37,28 @@ def extract_calendar():
     current_round = start_round
     now_ts = time.time()
 
-    while True:
-        url = f"https://www.sofascore.com/api/v1/unique-tournament/{league_id}/season/{season_id}/events/round/{current_round}"
-
-        try:
-            response = requests.get(url, impersonate="chrome")
-
-            if response.status_code != 200:
-                print(
-                    f"[INFO] Round {current_round} returned status {response.status_code}. Stopping calendar scan."
-                )
-                break
-
-            data = response.json()
-            events = data.get("events", [])
-
-            if not events:
-                print(
-                    f"[INFO] No events found in round {current_round}. Stopping calendar scan."
-                )
-                break
-
-            print(
-                f"[INFO] Round {current_round}: {len(events)} matches retrieved."
+    try:
+        while True:
+            url = (
+                f"{config.SOFASCORE_BASE_URL}/unique-tournament/{config.LEAGUE_ID}"
+                f"/season/{config.SEASON_ID}/events/round/{current_round}"
             )
+            status, data = client.fetch_json(url)
 
+            if status == 404:
+                print(f"[INFO] Round {current_round} returned 404. Stopping calendar scan.")
+                break
+
+            if status != 200 or data is None:
+                print(f"[WARN] Round {current_round} failed (status {status}). Stopping scan.")
+                break
+
+            events = data.get("events", [])
+            if not events:
+                print(f"[INFO] No events found in round {current_round}. Stopping calendar scan.")
+                break
+
+            print(f"[INFO] Round {current_round}: {len(events)} matches retrieved.")
             for event in events:
                 updated_records.append(
                     {
@@ -77,38 +77,27 @@ def extract_calendar():
                 for ev in events
             )
             if all_future_unstarted and current_round > start_round:
-                print(
-                    f"[INFO] Round {current_round} contains only future fixtures. Terminating scan."
-                )
+                print(f"[INFO] Round {current_round} contains only future fixtures. Stopping.")
                 break
 
             current_round += 1
-            time.sleep(random.uniform(1.0, 2.0))
+            time.sleep(random.uniform(*config.REQUEST_SLEEP_RANGE))
+    finally:
+        if updated_records:
+            new_df = pd.DataFrame(updated_records)
+            if not existing_df.empty:
+                updated_ids = set(new_df["match_id"])
+                retained_df = existing_df[~existing_df["match_id"].isin(updated_ids)]
+                final_df = pd.concat([retained_df, new_df], ignore_index=True)
+            else:
+                final_df = new_df
 
-        except Exception as exc:
-            print(
-                f"[ERROR] Failed fetching calendar for round {current_round}: {exc}"
-            )
-            break
+            final_df = final_df.sort_values(by=["round", "match_id"]).reset_index(drop=True)
+            final_df.to_parquet(config.CALENDAR_PATH, index=False)
+            print(f"[INFO] Calendar persisted. Total matches: {len(final_df)}.")
 
-    if updated_records:
-        new_df = pd.DataFrame(updated_records)
-
-        if not existing_df.empty:
-            updated_ids = set(new_df["match_id"])
-            retained_df = existing_df[~existing_df["match_id"].isin(updated_ids)]
-            final_df = pd.concat([retained_df, new_df], ignore_index=True)
-        else:
-            final_df = new_df
-
-        final_df = final_df.sort_values(by=["round", "match_id"]).reset_index(
-            drop=True
-        )
-        final_df.to_parquet(calendar_path, index=False)
-        print(f"[INFO] Calendar persisted. Total matches: {len(final_df)}.")
-
-def extract_lineups():
-    ruta_lineups = BRONZE_DIR / "lineups.parquet"
+def extract_lineups(client: SofascoreClient):
+    ruta_lineups = config.LINEUPS_PATH
     lineups_existentes = pd.read_parquet(ruta_lineups) if ruta_lineups.exists() else pd.DataFrame()
     downloaded_matches = set(lineups_existentes['match_id'].unique()) if not lineups_existentes.empty else set()
 
@@ -122,41 +111,42 @@ def extract_lineups():
 
     print(f"Partidos pendientes de alineaciones: {len(pendientes)}")
     lineups_nuevos = []
+    try:
+        for _, row in pendientes.iterrows():
+            match_id = row['match_id']
+            jornada = row['round']
+            url = f"https://www.sofascore.com/api/v1/event/{match_id}/lineups"
 
-    for _, row in pendientes.iterrows():
-        match_id = row['match_id']
-        jornada = row['round']
-        url = f"https://www.sofascore.com/api/v1/event/{match_id}/lineups"
+            status, datos_lineups = client.fetch_json(url)
+            if status == 200 and datos_lineups is not None:
+                for equipo in ['home', 'away']:
+                    lista_jugadores = datos_lineups.get(equipo, {}).get('players', [])
+                    for j in lista_jugadores:
+                        lineups_nuevos.append({
+                            "round": jornada,
+                            "match_id": match_id,
+                            "team_side": equipo,
+                            "player_id": j['player']['id'],
+                            "player_name": j['player']['name'],
+                            "position": j.get('position', 'N/A'),
+                            "is_starter": not j.get('substitute', False),
+                            "minutes_played": (j.get('statistics') or {}).get('minutesPlayed', 0)
+                        })
+                print(f"✅ Alineaciones extraídas para el partido {match_id} - {row['home_team']} vs {row['away_team']}")
+            else:
+                print(f"❌ Error al obtener lineups del partido {match_id}. Estado: {status}")
 
-        respuesta = requests.get(url, impersonate="chrome")
-        if respuesta.status_code == 200:
-            datos_lineups = respuesta.json()
-            for equipo in ['home', 'away']:
-                lista_jugadores = datos_lineups.get(equipo, {}).get('players', [])
-                for j in lista_jugadores:
-                    lineups_nuevos.append({
-                        "round": jornada,
-                        "match_id": match_id,
-                        "team_side": equipo,
-                        "player_id": j['player']['id'],
-                        "player_name": j['player']['name'],
-                        "position": j.get('position', 'N/A'),
-                        "is_starter": not j.get('substitute', False),
-                        "minutes_played": (j.get('statistics') or {}).get('minutesPlayed', 0)
-                    })
-            print(f"✅ Alineaciones extraídas para el partido {match_id}")
-        else:
-            print(f"❌ Error al obtener lineups del partido {match_id}. Estado: {respuesta.status_code}")
+            time.sleep(random.uniform(*config.REQUEST_SLEEP_RANGE))
+    finally:
+        if lineups_nuevos:
+                df_nuevos = pd.DataFrame(lineups_nuevos)
+                df_final = pd.concat([lineups_existentes, df_nuevos], ignore_index=True) if not lineups_existentes.empty else df_nuevos
+                df_final.to_parquet(config.LINEUPS_PATH, index=False)
+                print(f"[INFO] Guardadas {len(df_nuevos)} filas nuevas en {config.LINEUPS_PATH.name}")
 
-        time.sleep(random.uniform(1.0, 2.5))
-
-    if lineups_nuevos:
-        df_nuevos = pd.DataFrame(lineups_nuevos)
-        df_final = pd.concat([lineups_existentes, df_nuevos], ignore_index=True) if not lineups_existentes.empty else df_nuevos
-        df_final.to_parquet(ruta_lineups, index=False)
-
-def extract_events():
-    carpeta_eventos = BRONZE_DIR / "eventos_raw"
+    
+def extract_events(client: SofascoreClient):
+    carpeta_eventos = config.EVENTS_RAW_DIR
     carpeta_eventos.mkdir(parents=True, exist_ok=True)
 
     # 1. Recuperamos tanto los .parquet procesados como las marcas .empty
@@ -172,7 +162,7 @@ def extract_events():
                 except ValueError:
                     continue
 
-    lineups = pd.read_parquet(BRONZE_DIR / "lineups.parquet")
+    lineups = pd.read_parquet(config.BRONZE_DIR / "lineups.parquet")
     lineups_activos = lineups[lineups['minutes_played'] > 0]
 
     # 2. Filtrado vectorial instantáneo (O(1)) de los que ya están en disco
@@ -194,47 +184,38 @@ def extract_events():
 
         url = f"https://www.sofascore.com/api/v1/event/{match_id}/player/{player_id}/rating-breakdown"
 
-        try:
-            respuesta = requests.get(url, impersonate="chrome")
+        # Realizar la solicitud HTTP
+        status, datos = client.fetch_json(url)
 
-            if respuesta.status_code == 200:
-                datos = respuesta.json()
-                dataframes_temporales = []
+        if status == 200 and datos is not None:
+            dataframes_temporales = []
 
-                for tipo_evento, contenido in datos.items():
-                    if isinstance(contenido, list) and len(contenido) > 0:
-                        df_temp = pd.json_normalize(contenido)
-                        df_temp['event_category'] = tipo_evento
-                        dataframes_temporales.append(df_temp)
+            for tipo_evento, contenido in datos.items():
+                if isinstance(contenido, list) and len(contenido) > 0:
+                    df_temp = pd.json_normalize(contenido)
+                    df_temp['event_category'] = tipo_evento
+                    dataframes_temporales.append(df_temp)
 
-                if dataframes_temporales:
-                    df_eventos_jugador = pd.concat(dataframes_temporales, ignore_index=True)
-                    df_eventos_jugador['match_id'] = match_id
-                    df_eventos_jugador['player_id'] = player_id
-                    df_eventos_jugador.to_parquet(ruta_archivo, index=False)
-                    print(f"✅ Partido {match_id} | Jugador {player_id}: {len(df_eventos_jugador)} eventos guardados.")
-                else:
-                    # Jugador con minutos pero sin acciones registradas
-                    ruta_skip.touch()
-                    print(f"⚠️ Partido {match_id} | Jugador {player_id}: Sin eventos registrados.")
-
-            elif respuesta.status_code == 404:
-                ruta_skip.touch()
-                print(f"⚠️ Partido {match_id} | Jugador {player_id}: Desglose no disponible (404).")
+            if dataframes_temporales:
+                df_eventos_jugador = pd.concat(dataframes_temporales, ignore_index=True)
+                df_eventos_jugador['match_id'] = match_id
+                df_eventos_jugador['player_id'] = player_id
+                df_eventos_jugador.to_parquet(ruta_archivo, index=False)
+                print(f"[OK] Partido {match_id} | Jugador {player_id}: {len(df_eventos_jugador)} eventos.")
             else:
-                print(f"❌ Error {respuesta.status_code} en Partido {match_id} | Jugador {player_id}")
+                # Jugador con minutos pero sin acciones registradas
+                ruta_skip.touch()
+                print(f"[SKIP] Partido {match_id} | Jugador {player_id}: Sin eventos registrados.")
+        elif status == 404:
+            ruta_skip.touch()
+            print(f"[SKIP] Partido {match_id} | Jugador {player_id}: Desglose no disponible (404).")
 
-        except Exception as e:
-            print(f"❌ Fallo de conexión en Partido {match_id} | Jugador {player_id}: {e}")
-
-        time.sleep(random.uniform(1.0, 2.0))
+        time.sleep(random.uniform(*config.REQUEST_SLEEP_RANGE))
 
     print("\nExtracción de eventos completada.")
 
-def extract_shots():
-    
-
-    carpeta_tiros = BRONZE_DIR / "tiros_raw"
+def extract_shots(client: SofascoreClient):
+    carpeta_tiros = config.SHOTS_RAW_DIR
     os.makedirs(carpeta_tiros, exist_ok=True)
 
     procesados = set()
@@ -247,7 +228,7 @@ def extract_shots():
             except ValueError:
                 continue
 
-    lineups = pd.read_parquet(BRONZE_DIR / "lineups.parquet")
+    lineups = pd.read_parquet(config.BRONZE_DIR / "lineups.parquet")
     #Solo mantener los partidos que no tienen un archivo de tiros ya extraído
     match_ids = [m for m in lineups['match_id'].unique() if m not in procesados]
 
@@ -263,42 +244,47 @@ def extract_shots():
             
         url = f"https://www.sofascore.com/api/v1/event/{match_id}/shotmap"
         
-        try:
-            respuesta = requests.get(url, impersonate="chrome")
+        # Realizar la solicitud HTTP
+        status, datos = client.fetch_json(url)
+
+        if status == 200 and datos is not None:
+            shots = datos.get('shotmap', [])
             
-            if respuesta.status_code == 200:
-                datos = respuesta.json()
-                shots = datos.get('shotmap', [])
-                
-                if len(shots) > 0:
-                    df_temp = pd.json_normalize(shots)
-                    cols_basura = [c for c in df_temp.columns if 'fieldTranslations' in c or 'slug' in c or 'userCount' in c]
-                    df_temp = df_temp.drop(columns=cols_basura)
-                    df_temp['match_id'] = match_id
-                    df_temp.to_parquet(ruta_archivo, index=False)
-                    print(f"✅ Partido {match_id}: {len(df_temp)} disparos guardados.")
-                else:
-                    ruta_skip.touch()
-                    # Si el partido terminó 0-0 sin tiros o sin tracking
-                    
-            elif respuesta.status_code == 404:
-                ruta_skip.touch()
-                # Partido sin cobertura de shotmap
+            if len(shots) > 0:
+                df_temp = pd.json_normalize(shots)
+                cols_basura = [c for c in df_temp.columns if 'fieldTranslations' in c or 'slug' in c or 'userCount' in c]
+                df_temp = df_temp.drop(columns=cols_basura)
+                df_temp['match_id'] = match_id
+                df_temp.to_parquet(ruta_archivo, index=False)
+                print(f"[OK] Partido {match_id}: {len(df_temp)} disparos guardados.")
             else:
-                print(f"❌ Error {respuesta.status_code} en Partido {match_id}")
-                
-        except Exception as e:
-            print(f"❌ Fallo de conexión en Partido {match_id}: {e}")
+                ruta_skip.touch()
+                # Si el partido terminó 0-0 sin tiros o sin tracking
+                print(f"[SKIP] Partido {match_id}: Sin disparos registrados.")
+        elif status == 404:
+            ruta_skip.touch()
+            # Partido sin cobertura de shotmap
+            print(f"[SKIP] Partido {match_id}: Sin cobertura de shotmap.")
+        else:
+            print(f"[ERROR] Error {status} en Partido {match_id}")
             
-        time.sleep(random.uniform(1.2, 2.0))
+        time.sleep(random.uniform(*config.REQUEST_SLEEP_RANGE))
 
     print("\nExtracción completada.")
 
-def main():
-    extract_calendar()
-    extract_lineups()
-    extract_events()
-    extract_shots()
+def main() -> None:
+    config.BRONZE_DIR.mkdir(parents=True, exist_ok=True)
+    client = SofascoreClient()
+    try:
+        extract_calendar(client)
+        extract_lineups(client)
+        extract_events(client)
+        extract_shots(client)
+    except RateLimitAbortError as exc:
+        print(f"[ABORT] {exc}. Progreso parcial guardado; retoma más tarde.")
+    finally:
+        client.close()
+
 
 if __name__ == "__main__":
     main()

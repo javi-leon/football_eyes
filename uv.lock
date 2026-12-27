@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 resolution-markers = [
     "sys_platform == 'win32'",
@@ -497,6 +497,7 @@ dependencies = [
     { name = "duckdb" },
     { name = "ipykernel" },
     { name = "jupyter" },
+    { name = "pandas" },
     { name = "pyarrow" },
     { name = "soccerdata" },
 ]
@@ -507,6 +508,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.5.5" },
     { name = "ipykernel", specifier = ">=7.3.0" },
     { name = "jupyter", specifier = ">=1.1.1" },
+    { name = "pandas" },
     { name = "pyarrow", specifier = ">=25.0.1" },
     { name = "soccerdata", specifier = ">=1.9.1" },
 ]

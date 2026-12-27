@@ -10,3 +10,5 @@ wheels/
 .venv
 .env
 data/
+
+soccerdata_local/logs
