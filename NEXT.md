@@ -17,3 +17,14 @@
 - [ ] `SpatialTopologyEngine` (matriz de flujo 15 zonas + pérdidas críticas) sobre Hasselt y Francs Borains.
 - [ ] `MatchAnalysisEngine` orientado a vídeo + dossier PDF pre-partido + `README.md`.
 - [ ] Limpieza final de estilo/comentarios (*deslopificación*).
+
+# NEXT — football_eyes
+
+## Estado actual (cierre 28 dic 2026)
+- Fase 1.5 prácticamente cerrada: `uv run football-eyes` corre Silver -> Gold -> Validator en <0.5s con todos los [PASS].
+- Cobertura actual en disco: 105 lineups | 50 partidos completos de events | 0 shots.
+
+## Siguiente micro-acción (Mié 30 dic, tarde)
+1. Aplicar los 3 retoques rápidos en `gold.py` (`has_complete_events` en `team_match_gold`, `{prog_min}`, `event_minutes >= rep_min`).
+2. Comprobar si ya se levantó el 403 (o usar datos móviles) para bajar primero `shots_raw` (~105 peticiones, rápido) y completar los 55 partidos pendientes de `events_raw`.
+3. Ya con cobertura real de la 1ª vuelta, decidir y construir el primer motor táctico.
